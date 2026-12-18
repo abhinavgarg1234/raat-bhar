@@ -1,0 +1,402 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Raat Bhar backend - Hindi-first Delhi night-shelter bed holds (deploy in ap-southeast-2).
+
+Parameters:
+  FrontendOrigin:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^https?://[^/]+$'
+    Description: Deployed frontend origin for CORS, for example https://main.example.amplifyapp.com. Localhost:5173 is always allowed.
+  DemoSecret:
+    Type: String
+    NoEcho: true
+    MinLength: 16
+    Description: Secret required in the x-demo-secret header for demo reset and race simulation. Never commit a real value.
+  StaffPinHash:
+    Type: String
+    NoEcho: true
+    AllowedPattern: '^[A-Fa-f0-9]{64}$'
+    Description: Lowercase or uppercase SHA-256 hex digest of the staff PIN. Demo gating only, not production authentication.
+  NotificationEmail:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^.+@.+$'
+    Description: Optional SNS email subscription endpoint for hold notifications. The subscription must be confirmed from the inbox.
+  NotificationShelterId:
+    Type: String
+    Default: ajmeri-gate
+    Description: Shelter id used in the SNS subscription filter policy.
+  SheltersTableName:
+    Type: String
+    Default: raat-bhar-shelters
+    AllowedPattern: '^[A-Za-z0-9_.-]{3,255}$'
+  HoldsTableName:
+    Type: String
+    Default: raat-bhar-holds
+    AllowedPattern: '^[A-Za-z0-9_.-]{3,255}$'
+  AudioBucketName:
+    Type: String
+    Default: ''
+    AllowedPattern: '^$|^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$'
+    Description: Optional globally unique S3 bucket name for voice audio. Leave empty to let CloudFormation generate one.
+  PollyVoiceId:
+    Type: String
+    Default: Kajal
+    AllowedValues: [Kajal, Aditi]
+    Description: Hindi Polly voice. The API falls back to Aditi if the configured voice fails.
+  LogRetentionDays:
+    Type: Number
+    Default: 14
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90]
+
+Conditions:
+  HasFrontendOrigin: !Not [!Equals [!Ref FrontendOrigin, '']]
+  HasNotificationEmail: !Not [!Equals [!Ref NotificationEmail, '']]
+  HasAudioBucketName: !Not [!Equals [!Ref AudioBucketName, '']]
+
+Globals:
+  Function:
+    Runtime: nodejs24.x
+    Architectures: [arm64]
+    MemorySize: 512
+    Timeout: 30
+    Tags:
+      Project: raat-bhar
+
+Resources:
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: $default
+      CorsConfiguration:
+        AllowOrigins: !If
+          - HasFrontendOrigin
+          - - http://localhost:5173
+            - !Ref FrontendOrigin
+          - - http://localhost:5173
+        AllowMethods: [GET, POST, OPTIONS]
+        AllowHeaders: [content-type, x-staff-pin, x-demo-secret]
+        MaxAge: 3600
+      AccessLogSettings:
+        DestinationArn: !GetAtt ApiAccessLogGroup.Arn
+        Format: '$context.requestId $context.httpMethod $context.routeKey $context.status $context.responseLatency'
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 50
+        ThrottlingRateLimit: 25
+      Tags:
+        Project: raat-bhar
+
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        EntryPoints:
+          - services/api/src/index.ts
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+    Properties:
+      CodeUri: .
+      Handler: services/api/src/index.handler
+      Description: Raat Bhar HTTP API - shelters, atomic holds, voice, staff, and demo routes.
+      Environment:
+        Variables:
+          SHELTERS_TABLE: !Ref SheltersTable
+          HOLDS_TABLE: !Ref HoldsTable
+          AUDIO_BUCKET: !Ref AudioBucket
+          SNS_TOPIC_ARN: !Ref HoldNotificationTopic
+          DEMO_SECRET: !Ref DemoSecret
+          STAFF_PIN_HASH: !Ref StaffPinHash
+          POLLY_VOICE_ID: !Ref PollyVoiceId
+          FRONTEND_ORIGIN: !Ref FrontendOrigin
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Sid: ShelterAndHoldData
+              Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:Scan
+                - dynamodb:Query
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:DeleteItem
+                - dynamodb:BatchWriteItem
+                - dynamodb:TransactWriteItems
+              Resource:
+                - !GetAtt SheltersTable.Arn
+                - !GetAtt HoldsTable.Arn
+                - !Sub '${HoldsTable.Arn}/index/StatusExpiryIndex'
+            - Sid: VoiceAudioObjects
+              Effect: Allow
+              Action:
+                - s3:PutObject
+                - s3:GetObject
+              Resource: !Sub '${AudioBucket.Arn}/*'
+            - Sid: HindiTranscription
+              Effect: Allow
+              Action:
+                - transcribe:StartTranscriptionJob
+                - transcribe:GetTranscriptionJob
+              Resource: !Sub 'arn:aws:transcribe:${AWS::Region}:${AWS::AccountId}:transcription-job/raat-bhar-*'
+            - Sid: HindiSpeech
+              Effect: Allow
+              Action: polly:SynthesizeSpeech
+              Resource: '*'
+            - Sid: HoldNotification
+              Effect: Allow
+              Action: sns:Publish
+              Resource: !Ref HoldNotificationTopic
+      Events:
+        CorsPreflight:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: '/{proxy+}', Method: OPTIONS }
+        ListShelters:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: /shelters, Method: GET }
+        GetShelter:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: '/shelters/{shelterId}', Method: GET }
+        CreateHold:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: /holds, Method: POST }
+        GetHold:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: '/holds/{code}', Method: GET }
+        CancelHold:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: '/holds/{code}/cancel', Method: POST }
+        VoicePresign:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: /voice/presign, Method: POST }
+        StartVoiceJob:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: /voice/jobs, Method: POST }
+        GetVoiceJob:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: '/voice/jobs/{jobId}', Method: GET }
+        InterpretText:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: /voice/interpret-text, Method: POST }
+        Speak:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: /speak, Method: POST }
+        StaffAdjust:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: '/staff/shelters/{shelterId}/adjust', Method: POST }
+        StaffConfirmCounts:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: '/staff/shelters/{shelterId}/confirm-counts', Method: POST }
+        StaffHolds:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: '/staff/shelters/{shelterId}/holds', Method: GET }
+        StaffCheckIn:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: '/staff/holds/{code}/check-in', Method: POST }
+        DemoReset:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: /demo/reset, Method: POST }
+        DemoSimulateRace:
+          Type: HttpApi
+          Properties: { ApiId: !Ref HttpApi, Path: /demo/simulate-race, Method: POST }
+
+  SweeperFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      BuildMethod: esbuild
+      BuildProperties:
+        EntryPoints:
+          - services/sweeper/src/index.ts
+        Minify: true
+        Target: es2022
+        Sourcemap: true
+    Properties:
+      CodeUri: .
+      Handler: services/sweeper/src/index.handler
+      Description: Releases expired Raat Bhar holds transactionally every minute. DynamoDB TTL is garbage collection only.
+      MemorySize: 256
+      Timeout: 120
+      Environment:
+        Variables:
+          SHELTERS_TABLE: !Ref SheltersTable
+          HOLDS_TABLE: !Ref HoldsTable
+      Policies:
+        - Version: '2012-10-17'
+          Statement:
+            - Sid: ExpiredHoldRelease
+              Effect: Allow
+              Action:
+                - dynamodb:Query
+                - dynamodb:UpdateItem
+                - dynamodb:TransactWriteItems
+              Resource:
+                - !GetAtt SheltersTable.Arn
+                - !GetAtt HoldsTable.Arn
+                - !Sub '${HoldsTable.Arn}/index/StatusExpiryIndex'
+      Events:
+        EveryMinute:
+          Type: Schedule
+          Properties:
+            Schedule: rate(1 minute)
+            Enabled: true
+            Description: Release expired Raat Bhar holds every minute.
+
+  SheltersTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Ref SheltersTableName
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: shelterId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: shelterId
+          KeyType: HASH
+      SSESpecification:
+        SSEEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      Tags:
+        - Key: Project
+          Value: raat-bhar
+
+  HoldsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Ref HoldsTableName
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: holdId
+          AttributeType: S
+        - AttributeName: status
+          AttributeType: S
+        - AttributeName: expiresAtMs
+          AttributeType: N
+      KeySchema:
+        - AttributeName: holdId
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: StatusExpiryIndex
+          KeySchema:
+            - AttributeName: status
+              KeyType: HASH
+            - AttributeName: expiresAtMs
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+      TimeToLiveSpecification:
+        AttributeName: expiresAtSec
+        Enabled: true
+      SSESpecification:
+        SSEEnabled: true
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      Tags:
+        - Key: Project
+          Value: raat-bhar
+
+  AudioBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !If [HasAudioBucketName, !Ref AudioBucketName, !Ref 'AWS::NoValue']
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      CorsConfiguration:
+        CorsRules:
+          - AllowedOrigins: !If
+              - HasFrontendOrigin
+              - - http://localhost:5173
+                - !Ref FrontendOrigin
+              - - http://localhost:5173
+            AllowedMethods: [PUT]
+            AllowedHeaders: ['*']
+            ExposedHeaders: [ETag]
+            MaxAge: 3600
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireVoiceUploads
+            Status: Enabled
+            Prefix: voice/
+            ExpirationInDays: 1
+          - Id: ExpireTranscripts
+            Status: Enabled
+            Prefix: transcripts/
+            ExpirationInDays: 1
+      Tags:
+        - Key: Project
+          Value: raat-bhar
+
+  HoldNotificationTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      DisplayName: Raat Bhar hold notifications
+      Tags:
+        - Key: Project
+          Value: raat-bhar
+
+  HoldNotificationEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasNotificationEmail
+    Properties:
+      TopicArn: !Ref HoldNotificationTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+      FilterPolicyScope: MessageAttributes
+      FilterPolicy:
+        shelterId:
+          - !Ref NotificationShelterId
+
+  ApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: /aws/apigateway/raat-bhar-http-api
+      RetentionInDays: !Ref LogRetentionDays
+
+  ApiAccessLogResourcePolicy:
+    Type: AWS::Logs::ResourcePolicy
+    Properties:
+      PolicyName: raat-bhar-api-access-logs
+      PolicyDocument: !Sub |
+        {
+          "Version": "2012-10-17",
+          "Statement": [{
+            "Effect": "Allow",
+            "Principal": {"Service": "apigateway.amazonaws.com"},
+            "Action": ["logs:CreateLogStream", "logs:PutLogEvents"],
+            "Resource": "${ApiAccessLogGroup.Arn}:*"
+          }]
+        }
+
+  ApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${ApiFunction}'
+      RetentionInDays: !Ref LogRetentionDays
+
+  SweeperLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${SweeperFunction}'
+      RetentionInDays: !Ref LogRetentionDays
+
+Outputs:
+  ApiUrl:
+    Description: Base URL for VITE_API_BASE_URL.
+    Value: !Sub 'https://${HttpApi}.execute-api.${AWS::Region}.amazonaws.com'
+  SheltersTableName:
+    Value: !Ref SheltersTable
+  HoldsTableName:
+    Value: !Ref HoldsTable
+  AudioBucketName:
+    Value: !Ref AudioBucket
+  HoldNotificationTopicArn:
+    Value: !Ref HoldNotificationTopic

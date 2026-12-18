@@ -1,0 +1,26 @@
+# Copy to samconfig.toml and replace every CHANGE_ME value locally.
+# Never commit real secrets. StaffPinHash is the SHA-256 hex digest of the staff PIN.
+version = 0.1
+
+[default.build.parameters]
+cached = true
+parallel = true
+
+[default.validate.parameters]
+region = "ap-southeast-2"
+lint = true
+
+[default.deploy.parameters]
+stack_name = "raat-bhar"
+region = "ap-southeast-2"
+capabilities = "CAPABILITY_IAM"
+resolve_s3 = true
+confirm_changeset = true
+parameter_overrides = [
+  "FrontendOrigin=https://CHANGE_ME.example.com",
+  "DemoSecret=CHANGE_ME_AT_LEAST_16_CHARACTERS",
+  "StaffPinHash=CHANGE_ME_SHA256_HEX_DIGEST",
+  "NotificationEmail=CHANGE_ME@example.com",
+  "NotificationShelterId=ajmeri-gate",
+  "PollyVoiceId=Kajal",
+]
